@@ -1,0 +1,20 @@
+{
+  "name": "pstack",
+  "version": "0.15.51",
+  "repository": "https://github.com/wangzhankun/pstack4codex",
+  "description": "Codex port of Lauren Tan's pstack engineering workflows.",
+  "license": "MIT",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Pstack for Codex",
+    "shortDescription": "从问题复现、方案评审到实现、验证和交付",
+    "longDescription": "用 poteto-mode 根据任务选择工程流程，或单独调用调试、设计、并行评审、测试和技术写作技能。",
+    "category": "Developer Tools",
+    "logo": "./assets/logo.png",
+    "defaultPrompt": [
+      "用 poteto-mode 复现并修复当前失败的测试，给出验证证据。",
+      "用 interrogate 审查当前分支，只报告可复现的问题。",
+      "用 poteto-help 介绍适合这个项目的工作流。"
+    ]
+  }
+}
