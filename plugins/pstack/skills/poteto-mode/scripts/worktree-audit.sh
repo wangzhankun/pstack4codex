@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
-# Read-only worktree prune audit. Classifies every git worktree by size, merge
-# state, uncommitted work, remote/PR state, and the most recent chat that
-# operated in it. Emits a table sorted by size with a suggested bucket. Never
-# deletes anything; deletion stays a human-gated step in the playbook.
+# Audit linked worktrees without removing them. "safe" still needs approval.
+# Requires Git, Bash and Python 3. Origin or gh provides PR data. A dash in
+# PR means no open PR was found. An unknown value requires manual review.
 #
 # Usage: worktree-audit.sh [-b|--base <ref>] [repo-path]
 #   repo-path defaults to the current repo.
 #   -b sets the ref the MERGED column checks against (e.g. origin/integration).
-#   Without it the base is origin/HEAD, then origin/main, then origin/master.
-#   origin/HEAD is the remote's default branch, not necessarily the branch PRs
-#   merge into; pass -b when they differ.
+#   Defaults to the target of origin/HEAD, then origin/main or origin/master.
+#   An origin/<branch> base triggers a fetch of that branch.
 set -u
+set -o pipefail
 
 base=""
 while [ $# -gt 0 ]; do
@@ -27,9 +26,6 @@ repo="${1:-$(git rev-parse --show-toplevel 2>/dev/null)}"
 cd "$repo" || exit 1
 git rev-parse --git-dir >/dev/null 2>&1 || { echo "error: not a git repo: $repo" >&2; exit 1; }
 
-# Main worktree is the first entry; everything else is a candidate.
-main_wt=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
-
 if [ -z "$base" ]; then
 	for cand in "$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)" origin/main origin/master; do
 		[ -n "$cand" ] && git rev-parse --verify --quiet "$cand^{commit}" >/dev/null && { base="$cand"; break; }
@@ -38,109 +34,154 @@ if [ -z "$base" ]; then
 	echo "warn: no -b given; MERGED checks against $base" >&2
 fi
 
-# The base drives the merge check. The fetch is best-effort (stale is fine for
-# a first pass) and runs before the check, since -b may name a branch not
-# fetched yet. The explicit refspec creates it even in a single-branch clone.
+fresh=yes
+ref="$base"
 case "$base" in
-origin/*) git fetch origin "+refs/heads/${base#origin/}:refs/remotes/$base" --quiet 2>/dev/null \
-	|| echo "warn: could not fetch $base; merged column may be stale" >&2 ;;
+origin/*|refs/remotes/origin/*)
+	ref="refs/remotes/${base#refs/remotes/}"
+	git fetch origin "+refs/heads/${ref#refs/remotes/origin/}:$ref" --quiet 2>/dev/null || {
+		fresh=no
+		echo "warn: could not fetch $base; merge state unknown" >&2
+	} ;;
 esac
-git rev-parse --verify --quiet "$base^{commit}" >/dev/null 2>&1 || { echo "error: base ref not found: $base" >&2; exit 1; }
-
-# PR state by branch, fetched once as [{number, state, head}] with a lowercase
-# state. Origin when its CLI can read this repo's PRs, otherwise gh. Empty when
-# neither can.
-prs=$(mktemp)
-if command -v origin >/dev/null 2>&1 \
-	&& raw=$(origin pr list --author "@me" --state all --limit 1000 \
-		--json number,status,headRef 2>/dev/null); then
-	printf '%s' "$raw" | jq '[.[] | {number, state: .status, head: .headRef}]' > "$prs" 2>/dev/null
-elif raw=$(gh pr list --author "@me" --state all --limit 1000 \
-	--json number,state,headRefName 2>/dev/null); then
-	printf '%s' "$raw" | jq '[.[] | {number, state: (.state | ascii_downcase), head: .headRefName}]' > "$prs" 2>/dev/null
-fi
-[ -s "$prs" ] || echo "[]" > "$prs"
-
-# Index session headers once. A session may start in a subdirectory.
-sessions=$(mktemp)
-trap 'rm -f "$prs" "$sessions"' EXIT
-python3 - "${CODEX_HOME:-$HOME/.codex}/sessions" > "$sessions" <<'PYTHON'
-import datetime
-import json
-import sys
-from pathlib import Path
-
-latest = {}
-for path in Path(sys.argv[1]).rglob("*.jsonl"):
-    try:
-        with path.open("rb") as stream:
-            record = json.loads(stream.readline())
-        if record.get("type") != "session_meta":
-            continue
-        cwd = record["payload"]["cwd"]
-        latest[cwd] = max(latest.get(cwd, 0), int(path.stat().st_mtime))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        continue
-for cwd, timestamp in latest.items():
-    print(timestamp, datetime.date.fromtimestamp(timestamp), cwd, sep="\t")
-PYTHON
-if [ "$?" -ne 0 ]; then
-    echo "error: unable to index Codex sessions" >&2
-    exit 1
-fi
-now=$(date +%s)
+commit=$(git rev-parse --verify --quiet "$ref^{commit}") || { echo "error: base ref not found: $base" >&2; exit 1; }
 
 echo "# base: $base"
 printf "SIZE\tAGE\tMERGED\tDIRTY\tREMOTE\tPR\tLAST_CHAT\tBUCKET\tWORKTREE\n"
 
-git worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r wt; do
-	[ "$wt" = "$main_wt" ] && continue
+python3 - "$commit" "$fresh" "${CODEX_HOME:-$HOME/.codex}/sessions" <<'PYTHON' | sort -t$'\t' -k1,1 -rh
+import datetime
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
 
-	size=$(du -sh "$wt" 2>/dev/null | awk '{print $1}')
-	head=$(git -C "$wt" rev-parse HEAD 2>/dev/null)
-	head_ts=$(git -C "$wt" log -1 --format='%ct' HEAD 2>/dev/null || echo 0)
-	age=$([ "$head_ts" -gt 0 ] 2>/dev/null && echo "$(( (now - head_ts) / 86400 ))d" || echo "?")
+base, fresh, sessions = sys.argv[1:]
+now = time.time()
 
-	# Squash-merged branches are not ancestors of the base, so PR state is the
-	# real signal; merge-base only catches fast-forward/rebase merges.
-	git merge-base --is-ancestor "$head" "$base" 2>/dev/null && merged=YES || merged=no
 
-	# Hold tracked changes and untracked files for review.
-	if ! porcelain=$(git -C "$wt" status --porcelain 2>/dev/null); then dirty=unknown
-	elif [ -z "$porcelain" ]; then dirty=clean
-	elif printf '%s\n' "$porcelain" | grep -qv '^??'; then
-		dirty="wip:$(printf '%s\n' "$porcelain" | grep -cv '^??')"
-	else dirty="untracked:$(printf '%s\n' "$porcelain" | grep -c '^??')"; fi
+def command(*args):
+    return subprocess.check_output(args, stderr=subprocess.DEVNULL).decode(errors="surrogateescape").rstrip("\n")
 
-	branch=$(git -C "$wt" symbolic-ref --quiet --short HEAD 2>/dev/null || echo "")
-	if [ -z "$branch" ]; then remote=detached
-	elif git -C "$wt" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
-		[ "$(git -C "$wt" rev-parse "origin/$branch" 2>/dev/null)" = "$head" ] \
-			&& remote=pushed \
-			|| remote="ahead$(git -C "$wt" rev-list --count "origin/$branch..HEAD" 2>/dev/null)"
-	else remote=no-remote; fi
 
-	pr=$([ -n "$branch" ] && jq -r --arg b "$branch" \
-		'.[] | select(.head==$b) | "#\(.number)/\(.state)"' "$prs" 2>/dev/null | head -1)
-	[ -z "$pr" ] && pr="-"
+def pull_requests():
+    providers = (("origin", "all", "status", "headRef"), ("gh", "open", "state", "headRefName"))
+    for tool, scope, state_key, head_key in providers:
+        try:
+            raw = command(tool, "pr", "list", "--state", scope, "--limit", "1000",
+                          "--json", f"number,{state_key},{head_key}")
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        try:
+            rows = json.loads(raw)
+            if not isinstance(rows, list) or len(rows) >= 1000:
+                break
+            by_head = {}
+            for row in rows:
+                number, head, state = row["number"], row[head_key], row[state_key].lower()
+                if type(number) is not int or number < 1 or not isinstance(head, str) or not head:
+                    raise ValueError
+                if state not in ("open", "draft", "merged", "closed"):
+                    raise ValueError
+                if head not in by_head or state in ("open", "draft"):
+                    by_head[head] = f"#{number}/{state}"
+            return by_head
+        except (AttributeError, KeyError, TypeError, ValueError):
+            break
+    print("warn: PR list unavailable, invalid or incomplete. Verify PRs manually.", file=sys.stderr)
+    return None
 
-	read -r last_ts last < <(awk -F '\t' -v root="$wt" '
-        ($3 == root || index($3, root "/") == 1) && $1 > latest {
-            latest = $1
-            day = $2
-        }
-        END { print latest + 0, (day ? day : "-") }
-    ' "$sessions")
-	recent=$([ "$last_ts" -gt 0 ] 2>/dev/null && [ $(( (now - last_ts) / 86400 )) -le 4 ] && echo yes || echo no)
 
-	case "$dirty" in wip:*|untracked:*|unknown) bucket=hold-wip ;; *)
-		case "$pr" in */open|*/draft) bucket=hold-open-pr ;; *)
-			if [ "$recent" = yes ]; then bucket=verify-recent-chat
-			elif [ "$merged" = YES ]; then bucket=safe
-			else bucket=review; fi ;;
-		esac ;;
-	esac
+prs = pull_requests()
+latest = {}
+history_known = True
+scan_errors = []
+for root, folders, names in os.walk(sessions, onerror=scan_errors.append):
+    if any(Path(root, folder).is_symlink() for folder in folders):
+        history_known = False
+    for name in names:
+        if not name.endswith(".jsonl"):
+            continue
+        path = Path(root, name)
+        try:
+            timestamp = path.stat().st_mtime
+            with path.open("rb") as stream:
+                record = json.loads(stream.readline())
+            cwd = Path(record["payload"]["cwd"])
+            if record["type"] != "session_meta" or not cwd.is_absolute():
+                raise ValueError
+            cwd = cwd.resolve()
+            latest[cwd] = max(latest.get(cwd, 0), timestamp)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            history_known = False
+if scan_errors:
+    history_known = False
+if not history_known:
+    print("warn: Codex session index incomplete. Verify activity manually.", file=sys.stderr)
 
-	printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-		"$size" "$age" "$merged" "$dirty" "$remote" "$pr" "$last" "$bucket" "$wt"
-done | sort -t$'\t' -k1,1 -rh
+
+def changes(path):
+    try:
+        entries = command("git", "-C", path, "status", "--porcelain", "--untracked-files=normal").splitlines()
+    except subprocess.CalledProcessError:
+        return "unknown"
+    if not entries:
+        return "clean"
+    tracked = sum(not line.startswith("??") for line in entries)
+    return f"wip:{tracked}" if tracked else f"untracked:{len(entries)}"
+
+
+def remote_state(branch, head):
+    if not branch:
+        return "detached"
+    ref = f"refs/remotes/origin/{branch}"
+    if subprocess.call(["git", "show-ref", "--verify", "--quiet", ref]):
+        return "no-remote"
+    if command("git", "rev-parse", ref) == head:
+        return "pushed"
+    return "ahead" + command("git", "rev-list", "--count", f"{ref}..{head}")
+
+
+# The first record is the main checkout. Git NUL-delimits the paths and fields.
+trees = command("git", "worktree", "list", "--porcelain", "-z")
+for tree in trees.rstrip("\0").split("\0\0")[1:]:
+    info = dict(field.partition(" ")[::2] for field in tree.split("\0"))
+    path = Path(info["worktree"])
+    if any(c in str(path) for c in "\t\n\r"):
+        sys.exit("error: cannot represent a worktree path containing tabs or newlines")
+    head = info["HEAD"]
+    branch = info.get("branch", "")[len("refs/heads/"):]
+    dirty = changes(path)
+    pr = prs.get(branch, "-") if prs is not None and branch else "unknown"
+    merged = "unknown"
+    if head == "0" * len(head):
+        age, remote = "unknown", "unborn"
+    else:
+        remote = remote_state(branch, head)
+        created = int(command("git", "log", "-1", "--format=%ct", head))
+        age = f"{int((now - created) // 86400)}d"
+        if fresh == "yes":
+            status = subprocess.call(["git", "merge-base", "--is-ancestor", head, base])
+            merged = {0: "YES", 1: "no"}.get(status, "unknown")
+    timestamp = max((t for cwd, t in latest.items() if cwd == path or path in cwd.parents), default=0)
+    last = datetime.date.fromtimestamp(timestamp) if timestamp else ("-" if history_known else "unknown")
+
+    if dirty != "clean":
+        bucket = "hold-wip"
+    elif pr.endswith(("/open", "/draft")):
+        bucket = "hold-open-pr"
+    elif timestamp and now - timestamp < 5 * 86400:
+        bucket = "verify-recent-chat"
+    elif merged == "YES" and pr != "unknown" and history_known and "locked" not in info:
+        bucket = "safe"
+    else:
+        bucket = "review"
+
+    try:
+        size = command("du", "-sh", path).split()[0]
+    except (OSError, subprocess.CalledProcessError):
+        size = "?"
+    print(size, age, merged, dirty, remote, pr, last, bucket, path, sep="\t")
+PYTHON
