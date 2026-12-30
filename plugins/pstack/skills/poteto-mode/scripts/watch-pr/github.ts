@@ -30,7 +30,7 @@ export class ChecksUnavailable extends WatcherQueryError {
 const firstLine = (value: string): string =>
   value.trim().split(/\r?\n/, 1)[0]?.slice(0, 240) ?? "";
 function run(argv: readonly [string, ...string[]]): Promise<CommandResult> {
-  return new Promise((resolve, reject) => {
+  return new Promise<CommandResult>((resolve, reject) => {
     const child = spawn(argv[0], argv.slice(1), {
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -46,6 +46,15 @@ function run(argv: readonly [string, ...string[]]): Promise<CommandResult> {
     });
     child.on("error", reject);
     child.on("close", (code) => resolve({ code: code ?? -1, stdout, stderr }));
+  }).catch((error: unknown) => {
+    if (error instanceof Error && "code" in error &&
+        (error.code === "ENOENT" || error.code === "EACCES"))
+      throw new WatcherQueryError({
+        kind: "command-unavailable",
+        retryable: false,
+        detail: `Cannot run ${argv[0]} (${error.code}). Check installation, PATH and execute permissions.`,
+      });
+    throw error;
   });
 }
 function parseJson(text: string, label: string): unknown {
@@ -626,6 +635,9 @@ export async function resolveChecks(
   } while (after !== null);
   const fallback = nonEmpty(checks);
   if (fallback !== null) return { source: "graphql-rollup", checks: fallback };
+  if (fast.kind === "checks" ||
+      (fast.exitCode === 1 && /^no checks reported on the '.+' branch$/.test(fast.stderr.trim())))
+    return { source: "no-checks", checks: [] };
   const suffix =
     fast.kind === "unusable"
       ? `fast path exit=${fast.exitCode}; GraphQL rollup was empty${firstLine(fast.stderr) ? `; ${firstLine(fast.stderr)}` : ""}`

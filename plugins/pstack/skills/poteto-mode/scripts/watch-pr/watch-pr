@@ -1,6 +1,10 @@
-#!/usr/bin/env bun
-import { ensureDependenciesInstalled } from "../bootstrap.ts";
-
-ensureDependenciesInstalled();
-const { main } = await import("./cli.ts");
-process.exitCode = await main(process.argv.slice(2));
+#!/bin/sh
+entry="$(dirname "$0")/run.ts"
+if command -v node >/dev/null && node -e 'process.exit(process.features.typescript ? 0 : 1)'; then
+  exec node --disable-warning=ExperimentalWarning "$entry" "$@"
+fi
+if command -v bun >/dev/null; then
+  exec bun "$entry" "$@"
+fi
+echo "watch-pr requires Node with TypeScript support (22.18+ or 23.6+) or Bun." >&2
+exit 127
