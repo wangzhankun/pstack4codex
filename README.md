@@ -63,6 +63,31 @@ $pstack:poteto-help 怎样选择适合性能排查的工作流？
 
 插件入口见[市场清单](.agents/plugins/marketplace.json)和[插件清单](plugins/pstack/.codex-plugin/plugin.json)。
 
+## 跟踪上游 pstack
+
+[Sync pstack for Codex](.github/workflows/sync-upstream.yml) 每周一北京时间 08:17 左右检查一次。也可以在 GitHub Actions 中选择该工作流，在 `main` 上点击 **Run workflow**。
+
+同步器从 [cursor/plugins](https://github.com/cursor/plugins/tree/main/pstack) 读取 Git 树，按需下载变化的文件。只导入 `pstack/skills/`、`agents/`、`assets/` 和 `LICENSE`。上游清单只提供版本号。其他插件、Benny 自动化、上游 README 和独立文档的变更不会触发更新。
+
+1. 根据 [upstream.lock.json](upstream.lock.json) 获取旧版和新版，分别转换技能调用、目录引用和技能说明，再与本仓库做三方合并。新技能默认要求显式调用。保留 Codex 清单、执行规则、已有的调用策略和本地补丁。
+2. 有实现更新时，移植版取本地补丁号加一与上游版本中的较高者。同步器更新 README 和锁文件，检查新旧技能、流程索引及实际安装结果。测试使用只读权限。发布任务在独立环境中按相同提交重新生成候选，Git 树必须与测试对象一致。
+3. 测试通过后，机器人从 `automation/sync-pstack` 创建或更新一个面向 `main` 的 PR。请审核差异和测试结果。只有人工合并后，主干的同步基线才会前进。本地插件仍按[更新与卸载](#更新与卸载)操作。
+
+**发生冲突时**，打开失败运行的 Summary 查看文件和提交。重叠修改、未支持的 Cursor 指令或元数据需要人工适配。用下面的预览命令复现，在独立分支调整适配规则或移植冲突文件后重跑。不要单独提前更新锁文件。如果维护者已修改机器人分支或 PR 正文，自动更新会停下，保留人工修改。
+
+工作流只使用 GitHub 每次运行签发的临时令牌。不需要个人访问令牌。仓库须在 **Settings → Actions → General → Workflow permissions** 启用 **Allow GitHub Actions to create and approve pull requests**。只有发布任务请求代码和 PR 写权限，脚本不批准或合并 PR。GitHub 可能要求维护者点击 **Approve workflows to run**，以运行机器人 PR 上的额外检查。提 PR 前的回归已经独立运行。
+
+### 本地预览与历史回放
+
+从仓库根目录运行。默认预览不写入仓库。加 `--apply` 会在干净的检出中暂存候选改动，不提交、不推送。用 `--target <完整上游提交号>` 固定版本，用 `--source <本地上游仓库目录>` 读取本地 Git 对象。
+
+```bash
+python3 -B scripts/sync-upstream/sync.py
+python3 -B tests/replay_upstream.py
+```
+
+回放在临时 Git 仓库中验证真实历史更新、重复运行、冲突及无关插件变更。默认从 GitHub 读取固定提交。也可在回放命令后指定包含这些提交和文件的本地 `cursor/plugins` 仓库。
+
 ## 回归测试
 
 在 Linux 或 WSL 的仓库根目录运行。需要 Python 3.10 以上、Git、Codex CLI、Node 26、npm 和 Bun。安装与发现测试使用临时主目录，无需登录。GitHub 状态由本地命令替身提供。
