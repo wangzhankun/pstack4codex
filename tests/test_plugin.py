@@ -13,6 +13,7 @@ REPO = Path(__file__).resolve().parents[1]
 PLUGIN = REPO / "plugins/pstack"
 MARKET = "pstack4codex"
 IDENT = "pstack@" + MARKET
+LOCK = json.loads((REPO / "upstream.lock.json").read_text())
 
 
 def discover(cwd, env):
@@ -91,7 +92,7 @@ class Plugin(InstalledPlugin):
         self.assertEqual(active(), [manifest["version"]])
         self.assertTrue((self.installed / manifest["interface"]["logo"]).is_file())
         expected = {"pstack:" + f.parent.name for f in (PLUGIN / "skills").glob("*/SKILL.md")}
-        self.assertEqual(len(expected), 60)
+        self.assertEqual(len(expected), LOCK["skillCount"])
         data = discover(self.cwd, self.env)
         self.assertEqual(data["errors"], [])
         entries = [s for s in data["skills"] if s.get("pluginId") == IDENT and s["enabled"]]
@@ -124,7 +125,7 @@ class Plugin(InstalledPlugin):
         self.assertIsNotNone(fallback)
         self.assertTrue((role.parent / fallback[1]).samefile(self.mode / "SKILL.md"))
         plays = (self.mode / "SKILL.md").read_text().strip().splitlines()[-1].rstrip(".").split(", ")
-        self.assertEqual(len(plays), 22)
+        self.assertEqual(len(plays), LOCK["playbookCount"])
         self.assertCountEqual([name.lower().replace(" ", "-") for name in plays],
                               [p.stem for p in (self.mode / "playbooks").glob("*.md")])
         for page in self.installed.rglob("*.md"):
