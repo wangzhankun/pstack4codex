@@ -1,6 +1,6 @@
 ### Opening a PR
 
-Invoked at the end of every other playbook.
+Use only when the user authorizes opening a PR. For local edits finish with the verified diff. For a read-only task report findings.
 
 Work from a git worktree off trunk, and keep unrelated work out of it. Rebase into small, landable commits. Review and simplify the diff before commit.
 

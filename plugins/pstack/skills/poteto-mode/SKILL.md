@@ -78,9 +78,9 @@ Proceed with authorized work. Keep the user's scope and stop conditions througho
 
 ## Subagents
 
-The main conversation owns the playbook and reviews every result. Follow [Codex delegation](../../CODEX.md#delegation). Give a playbook delegate the absolute paths to worker.md, ../../agents/poteto-agent.md and this skill. Routed workflows can specify another role.
+The main conversation owns the playbook and reviews every result. Follow [Codex delegation](../../CODEX.md#delegation). Give a playbook delegate the absolute paths to worker.md, ../../agents/poteto-agent.md and this skill. For Arena and Eval candidates and judges use [independent runs](../../CODEX.md#independent-runs) instead. Routed workflows can specify another role.
 
-Use the playbook filename without its extension for implementation model preferences, `swarm workers` for verification and mechanical edits, and `judgment and prose` for other single delegates. Use the respective panel settings for arena and interrogate. Verify the diff and summarize the work yourself.
+Resolve role preferences in the order defined in CODEX.md. Verify the diff and summarize the work yourself.
 
 **Fresh subagents by default.** Give a fix round, a follow-up, a retry, or the next queue item to a fresh subagent with the original brief, every later directive, and the prior agent's report and branch. Resume an existing subagent only when the work needs state that lives in it and is costly to move: its checkout, its uncommitted changes, or a process it still runs.
 

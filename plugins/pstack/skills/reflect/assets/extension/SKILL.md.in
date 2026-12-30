@@ -1,0 +1,14 @@
+---
+name: pstack-<skill>-local
+description: "Apply local rules to pstack's <skill> workflow when the user selects $pstack-<skill>-local."
+---
+
+Open the enabled `$pstack:<skill>` from `pstack@pstack4codex` in the current Codex skill catalog.
+If the catalog omits the path, run `python3 scripts/base.py` using this extension's absolute script path.
+If you cannot confirm the installed base, report the missing dependency and stop.
+
+Read the base skill and resolve its files from its own directory.
+Name this local entry and the loaded base path in your first update.
+Apply these local rules to the base workflow within the user's authorization.
+
+<instructions>
