@@ -15,9 +15,11 @@ Run project commands in the target checkout. Respond in the user's language.
 - Use the session's tools for shell, search, edits and browser interaction.
   For a missing integration, use an available equivalent and identify any
   evidence you could not obtain. For monitoring, poll in the active session
-  and record a resume point if interrupted. If the Bun PR watcher is unavailable,
-  use GitHub CLI checks, review threads and current head status. Recheck the
-  head before each authorized merge and disclose any unavailable signal.
+  and record a resume point if interrupted. The PR watcher uses Node with
+  native TypeScript support or Bun and invokes gh. If unavailable, check the
+  current head, base, merge state, approvals, threads and CI directly on the
+  forge. Stop on unavailable or conflicting evidence. Recheck the verified
+  head and target before each authorized merge.
 
 ## Delegation
 
@@ -31,10 +33,33 @@ and disclose any missing independent check or model comparison.
 
 Inherit the session model and effort by default. For delegated work read
 `pstack-models.json` in the Codex home directory (`$CODEX_HOME`, normally
-`~/.codex`) if present. Use the role's model and effort only if supported
-by the current session. For a panel prefer different available models.
-With one model use independent briefs and identify the shared model.
-If the goal requires distinct models, report any missing comparison.
+`~/.codex`) if present. Use the first applicable role below. Missing fields
+inherit session settings. A missing role does not change the task's role.
+
+1. Use the applicable panel for Arena runners, Arena cross-judges or Interrogate reviewers.
+2. For implementation in a configured playbook use its filename stem, including
+   mechanical changes in `refactoring`.
+3. Use `swarm workers` for verification and other mechanical work.
+4. Use `judgment and prose` for remaining single delegates.
+
+Only pass a model or effort when authorized and supported by the current tool.
+If an override requires an empty history, use `fork_turns="none"` with a
+self-contained brief. Otherwise inherit and disclose any unmet preference.
+Record the models actually used. With one model identify the shared model
+and any missing comparison.
+
+### Independent runs
+
+For each Arena or Eval candidate and each judge, start a new agent with
+`fork_turns="none"` or a verified equivalent. Default forks may copy the
+entire conversation. Keep the worker.md kickoff, omit role and mode files,
+and check all visible names, paths and inputs for clues. Give each candidate
+only its task, neutral project material and an isolated output location.
+Give judges the task, criteria and anonymized outputs without author, model,
+variant or parent rationale. Keep the mapping and other runs out of reach.
+Empty history alone does not isolate a shared filesystem. When isolation
+cannot be established, label the result non-blind. If blindness is required,
+report that limit and keep only independently verifiable checks.
 
 ## Session history
 

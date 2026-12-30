@@ -1,6 +1,7 @@
 {
   "name": "pstack",
-  "version": "0.15.51",
+  "version": "0.15.52",
+  "author": { "name": "pstack4codex contributors" },
   "repository": "https://github.com/wangzhankun/pstack4codex",
   "description": "Codex port of Lauren Tan's pstack engineering workflows.",
   "license": "MIT",
@@ -12,9 +13,9 @@
     "category": "Developer Tools",
     "logo": "./assets/logo.png",
     "defaultPrompt": [
-      "用 poteto-mode 复现并修复当前失败的测试，给出验证证据。",
-      "用 interrogate 审查当前分支，只报告可复现的问题。",
-      "用 poteto-help 介绍适合这个项目的工作流。"
+      "$pstack:poteto-mode 复现并修复当前失败的测试，给出验证证据。",
+      "$pstack:interrogate 审查当前分支，只报告可复现的问题。",
+      "$pstack:poteto-help 介绍适合这个项目的工作流。"
     ]
   }
 }

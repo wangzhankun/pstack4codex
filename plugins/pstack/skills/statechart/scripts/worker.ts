@@ -12,16 +12,22 @@ import { check, messageOf } from "./run.ts";
 
 const [mode, stage, ...rest] = process.argv.slice(2);
 
+async function loadView(file: string | undefined) {
+  if (!file) return {};
+  const url = pathToFileURL(path.resolve(file)).href;
+  // Node 26 prints a stack even for caught primitive throws during synchronous ESM evaluation.
+  const source = `export * as view from ${JSON.stringify(url)}; await 0;`;
+  const { view } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+  return view;
+}
+
 try {
   const draft = path.join(stage, "draft");
   let exit: number;
 
   if (mode === "lean") {
     const [leanFile, theorem, tacticsFlag, viewFile] = rest;
-    const view = checkLeanView(
-      viewFile ? await import(pathToFileURL(path.resolve(viewFile)).href) : {},
-      inspect,
-    );
+    const view = checkLeanView(await loadView(viewFile), inspect);
     const facts = await extractFacts({ file: leanFile, theorem });
     const compiled = compileLean(facts, { view, tactics: tacticsFlag === "1" });
     exit = compiled.exit;
@@ -37,10 +43,7 @@ try {
     }
   } else {
     const [specFile, configFile, viewFile] = rest;
-    const view = checkView(
-      viewFile ? await import(pathToFileURL(path.resolve(viewFile)).href) : {},
-      inspect,
-    );
+    const view = checkView(await loadView(viewFile), inspect);
     const compiled = compile(await check(specFile, configFile), view);
     exit = compiled.exit;
     fs.mkdirSync(draft);

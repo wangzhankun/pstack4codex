@@ -1,4 +1,5 @@
 import type * as T from "./types.ts";
+import { conflictBlocker, gateReason } from "./policy.ts";
 export const renderJson = (verdict: T.WatcherVerdict): string =>
   `${JSON.stringify(verdict)}\n`;
 function ciCell(row: T.PrSnapshot): string {
@@ -6,7 +7,7 @@ function ciCell(row: T.PrSnapshot): string {
   const was = row.ci.hadPreviousPassingCi ? ", was ✅" : "";
   switch (row.ci.kind) {
     case "ci-clean":
-      return "✅";
+      return row.ci.source === "no-checks" ? "no checks" : "✅";
     case "ci-pending":
       return `⏳ ${row.ci.pending.length} pending${was}`;
     case "ci-failing":
@@ -22,6 +23,10 @@ function ciCell(row: T.PrSnapshot): string {
 function reviewCell(row: T.PrSnapshot): string {
   if (row.kind !== "open") return "\u2014";
   const open = row.threads.length;
+  const review = row.facts.reviewDecision;
+  if (review === "REVIEW_REQUIRED" || gateReason(row, false) === "review-required")
+    return "⏳ approval required";
+  if (review === "CHANGES_REQUESTED") return "⚠️ changes requested";
   return row.reviewAutomationRunning
     ? open
       ? `🤖 running, ${open} open`
@@ -33,14 +38,11 @@ function reviewCell(row: T.PrSnapshot): string {
 function mergeCell(row: T.PrSnapshot): string {
   if (row.kind === "merged") return "✅ merged";
   if (row.kind === "closed") return "❌ closed";
-  if (row.facts.isDraft) return "⏸ draft";
-  if (row.facts.reviewDecision === "CHANGES_REQUESTED")
-    return "⚠️ changes requested";
-  return row.facts.mergeable === "CONFLICTING" ||
-    row.facts.mergeStateStatus === "DIRTY" ||
-    row.facts.mergeStateStatus === "CONFLICTING"
-    ? "⚠️ conflict"
-    : "✅";
+  if (row.kind === "wrong-base")
+    return `⚠️ merged into ${row.facts.baseRefName}, expected ${row.trunk}`;
+  if (conflictBlocker(row)) return "⚠️ conflict";
+  const reason = gateReason(row, false);
+  return reason ? `⚠️ ${reason}` : "✅";
 }
 export function renderStatusTable(rows: T.NonEmpty<T.PrSnapshot>): string {
   const lines = ["| PR | CI | Review | Merge |", "| --- | --- | --- | --- |"];
@@ -105,16 +107,20 @@ function renderBlocker(blocker: T.MergeBlocker | StatusQueryBlocker): string {
       ].join("\n");
     }
     case "merge-gate": {
-      const action =
-        blocker.reason === "closed-without-merge"
-          ? "restore or remove the closed PR from the queued stack"
-          : blocker.reason === "draft-pr"
-            ? "mark the PR ready for review before waiting for the merge queue"
-            : "resolve the changes-requested review before waiting for the merge queue";
+      const actions = {
+        "closed-without-merge": "restore or remove the closed PR from the queued stack",
+        "wrong-merge-base": "check the actual merge target and verify the patch on trunk",
+        "draft-pr": "mark the PR ready for review before waiting for the merge queue",
+        "changes-requested": "resolve the changes-requested review",
+        "review-required": "wait for the required approval",
+        "stale-base": "report the stale base to the branch owner",
+        "merge-blocked": "inspect the GitHub merge requirements",
+        "merge-unknown": "recheck mergeability before proceeding",
+      } satisfies Record<T.MergeGateReason, string>;
       return [
         `BLOCKER: ${blocker.reason}`,
         `pr=${blocker.pr.number}`,
-        `action=${action}`,
+        `action=${actions[blocker.reason]}`,
       ].join("\n");
     }
     case "status-query":
@@ -149,12 +155,12 @@ export function renderPretty(verdict: T.WatcherVerdict): string {
     case "READY": {
       const detail =
         verdict.scope.kind === "single" && verdict.scope.pr.kind === "ready-pr"
-          ? `\nmergeStateStatus=${verdict.scope.pr.proof.ci.github.mergeStateStatus}\nreviewDecision=${verdict.scope.pr.proof.gate.reviewDecision}\nisDraft=${verdict.scope.pr.proof.gate.draft === "draft-allowed"}${verdict.scope.pr.proof.gate.draft === "draft-allowed" ? "\nnote=draft allowed (--allow-draft); leave draft \u2014 do not mark ready" : ""}`
+          ? `\nheadRefOid=${verdict.scope.pr.proof.headRefOid}\nbaseRefName=${verdict.scope.pr.proof.baseRefName}\nmergeStateStatus=${verdict.scope.pr.proof.ci.github.mergeStateStatus}\nreviewDecision=${verdict.scope.pr.proof.gate.reviewDecision}\nisDraft=${verdict.scope.pr.proof.gate.draft === "draft-allowed"}${verdict.scope.pr.proof.gate.draft === "draft-allowed" ? "\nnote=draft allowed (--allow-draft); leave draft \u2014 do not mark ready" : ""}`
           : "";
       return `READY: no merge conflicts, no unresolved review threads, no failing or pending checks${detail}\n`;
     }
     case "COMPLETE":
-      return `COMPLETE: queued stack merged (${verdict.queue.length} PR${verdict.queue.length === 1 ? "" : "s"})\n`;
+      return `COMPLETE: queued stack merged into ${verdict.trunk} (${verdict.queue.length} PR${verdict.queue.length === 1 ? "" : "s"})\n`;
     case "TIMEOUT":
       if (verdict.reason.kind === "pending-checks")
         return "TIMEOUT: checks still pending\n";

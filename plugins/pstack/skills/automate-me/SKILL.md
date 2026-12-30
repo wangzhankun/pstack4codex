@@ -1,6 +1,6 @@
 ---
 name: automate-me
-description: "Use for \"automate me\", \"create/update/refresh my -mode skill\", \"turn/capture my preferences or working style into a skill\", or wanting agents to follow how the user works. Drafts or revises a personal -mode skill via create-skill + unslop, optionally pulling fresh evidence from recent transcripts."
+description: "Create or revise a personal mode skill from the user's working preferences. Use for automate me, update my mode skill, or capture my working style."
 ---
 
 Read [Codex execution rules](../../CODEX.md) once per session before using this skill.
@@ -21,7 +21,7 @@ Look recursively for `.agents/skills/**/*-mode/SKILL.md` and `~/.agents/skills/*
 - Start fresh (rare, ask why before doing it)
 
 Update mode changes the rest of the flow:
-- Step 1 mines only history since the skill was last edited (`git log -1 --format=%cI <path>`).
+- Step 1 covers history since the last edit. For tracked project skills use `git log -1 --format=%cI -- <path>`. For personal skills use the file modification time as an estimate.
 - Step 2 asks what's changed or missing, not what to capture from zero.
 - Step 4 edits the existing file in place. Preserve sections the user hasn't contradicted. Revise ones with new evidence. Add new sections only for genuinely new rules.
 
@@ -44,7 +44,7 @@ Cross-check across slices before elevating a signal. Patterns seen in 2+ slices 
 
 Mining misses intent that hasn't come up yet. Use a structured question when available rather than asking the user to type from scratch.
 
-Shape: one or two questions with 4-6 options each, `allow_multiple: true` for category questions. Start broad ("Which areas matter most?"), then follow up on selected areas with specific options. After the structured rounds, one free-form chat question catches anything the options missed.
+Ask one or two questions. Use only the fields the current tool supports. If the user can choose several categories and the tool only supports one, ask for a free-text list. Follow up only on unresolved choices.
 
 Don't dump 20 questions.
 
@@ -69,19 +69,18 @@ Use the available `skill-creator` skill to author the skill. Placement:
 
 - Path: preserve an existing mode skill's category. For a new mode, use `.agents/skills/<handle>/<handle>-mode/SKILL.md` when the repo has an established personal category for that handle. Otherwise default to `.agents/skills/<handle>-mode/SKILL.md` in the project (or `~/.agents/skills/<handle>-mode/` if the user prefers a personal skill).
 - Handle: the user's first name or chosen identifier.
-- Frontmatter `description`: trigger on their name + `/<handle>-mode` + "work in their style", not on generic keywords like "write code" or "review PR".
-- Frontmatter formatting: follow `create-skill`'s YAML rules. Keep `description` as one YAML scalar. Quote it or use `description: >-` with indented continuation lines when punctuation or wrapping requires it.
-- For explicit invocation put `allow_implicit_invocation: false` under `policy` in agents/openai.yaml.
+- Use a lowercase, hyphenated `name` matching the folder. Describe when to use the person's style in one YAML scalar. Show the explicit Codex invocation as `$<handle>-mode`.
+- Preserve the existing invocation policy. If the user requests explicit-only selection, set `policy.allow_implicit_invocation` to `false` in `agents/openai.yaml`.
 
 ### 5. Iterate on prose
 
-Apply the **unslop** skill and `create-skill`'s writing guidelines to every line.
+Apply the **unslop** skill and the writing guidelines in `skill-creator`.
 
 Show the draft to the user and take feedback. Expect multiple iterations. Cut ruthlessly. A mode skill is not a manual.
 
 ### 6. Land it
 
-Work in a worktree off main. Commit and open a PR. Don't push to main directly.
+Validate the new skill and confirm its name and path in the skill picker or `skills/list` when available. Keep personal skills outside project Git operations. For project skills follow the user's scope and the authorization rules in CODEX.md.
 
 ## Guardrails
 
@@ -94,11 +93,11 @@ Work in a worktree off main. Commit and open a PR. Don't push to main directly.
 
 ## Evaluation
 
-A `-mode` skill is subjective output. A `create-skill`-style test/iterate benchmark loop isn't useful here. Vibe-check with the user: does it read like them? Did it miss anything? Then ship.
+A personal mode captures preferences. Check the draft with the user before treating it as final.
 
 Run a description-optimization loop only if the skill's trigger accuracy turns out to be a problem in practice.
 
 ## When not to use
 
-- User wants a task-specific skill (not working conventions): `create-skill` alone, no mining required.
+- User wants a task-specific skill (not working conventions): `skill-creator` alone, no mining required.
 - User wants to capture one narrow workflow (e.g. "how I write commit messages"). That's a regular skill, not a mode skill.

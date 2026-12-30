@@ -41,6 +41,8 @@ const readyPr = {
   kind: "ready-pr",
   context,
   proof: {
+    headRefOid: "head",
+    baseRefName: "main",
     mergeability: "clear",
     threads: [],
     ci: cleanCi,

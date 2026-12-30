@@ -1,53 +1,74 @@
+import { isDeepStrictEqual } from "node:util";
 import {
+  ChecksUnavailable,
   WatcherQueryError,
   resolveChecks,
   resolveReviewThreads,
 } from "./github.ts";
 import type * as T from "./types.ts";
 import { nonEmpty } from "./types.ts";
+type GateFacts = Pick<T.PullRequestFacts,
+  "mergeStateStatus" | "mergeable" | "reviewDecision" | "isDraft"
+>;
+function hasConflict(facts: GateFacts): boolean {
+  return facts.mergeable === "CONFLICTING" ||
+    facts.mergeStateStatus === "DIRTY" ||
+    facts.mergeStateStatus === "CONFLICTING";
+}
+function hasOwnerGate(checks: readonly T.Check[]): boolean {
+  return checks.some((check) => check.kind === "code-review-gate");
+}
+function openGate(facts: GateFacts, allowDraft: boolean, ownerGate = false): T.MergeGateReason | null {
+  if (facts.mergeStateStatus === "BEHIND") return "stale-base";
+  if (facts.reviewDecision === "CHANGES_REQUESTED") return "changes-requested";
+  if (facts.reviewDecision === "REVIEW_REQUIRED" || ownerGate) return "review-required";
+  if (facts.mergeable === "UNKNOWN" || facts.mergeStateStatus === "UNKNOWN")
+    return "merge-unknown";
+  if ((facts.isDraft || facts.mergeStateStatus === "DRAFT") && !allowDraft)
+    return "draft-pr";
+  if (facts.mergeStateStatus !== "CLEAN" &&
+      !(facts.mergeStateStatus === "DRAFT" && facts.isDraft && allowDraft))
+    return "merge-blocked";
+  return null;
+}
 export function assessGitHubMerge(args: {
-  readonly mergeStateStatus: T.MergeStateStatus;
+  readonly facts: GateFacts;
+  readonly allowDraft: boolean;
   readonly headRollupState: T.RollupState;
+  readonly ownerGate?: boolean;
 }): T.GitHubMergeAssessment {
-  if (args.mergeStateStatus === "BLOCKED") {
-    if (args.headRollupState === "ERROR" || args.headRollupState === "FAILURE")
-      return {
-        kind: "refused",
-        mergeStateStatus: args.mergeStateStatus,
-        headRollupState: args.headRollupState,
-      };
-    return {
-      kind: "allowed",
-      basis: "rollup",
-      mergeStateStatus: args.mergeStateStatus,
-      headRollupState: args.headRollupState,
-    };
-  }
-  return {
-    kind: "allowed",
-    basis: "merge-state",
-    mergeStateStatus: args.mergeStateStatus,
-    headRollupState: args.headRollupState,
-  };
+  const { facts, headRollupState } = args;
+  const { mergeStateStatus } = facts;
+  if (args.ownerGate)
+    return { kind: "unconfirmed", mergeStateStatus, headRollupState };
+  if ((mergeStateStatus === "BLOCKED" || mergeStateStatus === "CLEAN" || mergeStateStatus === "DRAFT") &&
+      (headRollupState === "ERROR" || headRollupState === "FAILURE"))
+    return { kind: "refused", mergeStateStatus, headRollupState };
+  if ((mergeStateStatus === "CLEAN" || mergeStateStatus === "DRAFT") &&
+      (headRollupState === "SUCCESS" || headRollupState === null) &&
+      !hasConflict(facts) && openGate(facts, args.allowDraft) === null)
+    return { kind: "allowed", basis: "merge-state", mergeStateStatus, headRollupState };
+  return { kind: "unconfirmed", mergeStateStatus, headRollupState };
 }
 async function mergeAssessment(
   reader: T.GitHubReader,
-  facts: T.PullRequestFacts
+  facts: T.PullRequestFacts,
+  checks: T.CheckRead,
+  allowDraft: boolean
 ) {
   const commits = await reader.commitRollups(facts.context);
-  const headRollupState =
-    facts.headRefOid === null
-      ? null
-      : (commits.find((commit) => commit.oid === facts.headRefOid)?.state ??
-        null);
+  const head = commits.at(-1);
+  if (!facts.headRefOid || head?.oid !== facts.headRefOid)
+    throw new ChecksUnavailable(`Cannot confirm current head of #${facts.context.number}`);
+  if ((checks.source === "no-checks") !== (head.state === null))
+    throw new ChecksUnavailable(`Inconsistent check evidence for #${facts.context.number}`);
+  const ownerGate = hasOwnerGate(checks.checks);
   return {
+    ownerGate,
     hadPreviousPassingCi: commits.some(
       (commit) => commit.oid !== facts.headRefOid && commit.state === "SUCCESS"
     ),
-    github: assessGitHubMerge({
-      mergeStateStatus: facts.mergeStateStatus,
-      headRollupState,
-    }),
+    github: assessGitHubMerge({ facts, allowDraft, ownerGate, headRollupState: head.state }),
   };
 }
 const AUTOMATION_TOKENS = [
@@ -61,24 +82,21 @@ export async function readSnapshot(args: {
   readonly context: T.PrContext;
   readonly pendingHistory: "include" | "omit";
   readonly allowDraft: boolean;
+  readonly trunk?: string;
 }): Promise<T.PrSnapshot> {
   const facts = await args.reader.pullRequest(args.context);
-  if (facts.state === "MERGED" || facts.mergedAt !== null)
+  if (facts.state === "MERGED" || facts.mergedAt !== null) {
+    if (args.trunk !== undefined && facts.baseRefName !== args.trunk)
+      return { kind: "wrong-base", context: args.context, facts, trunk: args.trunk };
     return { kind: "merged", context: args.context, facts };
+  }
   if (facts.state === "CLOSED")
     return { kind: "closed", context: args.context, facts };
   const threads = await resolveReviewThreads(args.reader, args.context);
   const checks = await resolveChecks(args.reader, args.context);
-  const failed = nonEmpty(
-    checks.checks.filter(
-      (check): check is T.FailedCheck => check.kind === "failed"
-    )
-  );
-  const pending = nonEmpty(
-    checks.checks.filter(
-      (check): check is T.PendingCheck => check.kind === "pending"
-    )
-  );
+  const all: readonly T.Check[] = checks.checks;
+  const failed = nonEmpty(all.filter((check) => check.kind === "failed"));
+  const pending = nonEmpty(all.filter((check) => check.kind === "pending"));
   let ci: T.CiState;
   if (failed === null && pending !== null && args.pendingHistory === "omit")
     ci = {
@@ -90,7 +108,8 @@ export async function readSnapshot(args: {
       hadPreviousPassingCi: false,
     };
   else {
-    const merge = await mergeAssessment(args.reader, facts);
+    const merge = await mergeAssessment(args.reader, facts, checks, args.allowDraft);
+    const rollup = merge.github.headRollupState;
     const base = {
       source: checks.source,
       all: checks.checks,
@@ -114,6 +133,16 @@ export async function readSnapshot(args: {
       };
     else if (pending !== null)
       ci = { ...base, kind: "ci-pending", failed: [], pending };
+    else if (!merge.ownerGate && (rollup === "PENDING" || rollup === "EXPECTED"))
+      ci = {
+        ...base,
+        kind: "ci-pending",
+        failed: [],
+        pending: [{
+          kind: "pending", name: "GitHub status rollup", reportedState: rollup,
+          description: "", link: "", workflow: "",
+        }],
+      };
     else
       ci = {
         ...base,
@@ -138,11 +167,8 @@ export async function readSnapshot(args: {
     ),
   };
 }
-const conflictBlocker = (row: T.PrSnapshot): T.MergeBlocker | null =>
-  row.kind === "open" &&
-  (row.facts.mergeable === "CONFLICTING" ||
-    row.facts.mergeStateStatus === "DIRTY" ||
-    row.facts.mergeStateStatus === "CONFLICTING")
+export const conflictBlocker = (row: T.PrSnapshot): T.MergeBlocker | null =>
+  row.kind === "open" && hasConflict(row.facts)
     ? { kind: "merge-conflicts", pr: row.context, facts: row.facts }
     : null;
 function threadBlocker(row: T.PrSnapshot): T.MergeBlocker | null {
@@ -157,16 +183,14 @@ const ciBlocker = (row: T.PrSnapshot): T.MergeBlocker | null =>
   (row.ci.kind === "ci-failing" || row.ci.kind === "ci-github-rejected")
     ? { kind: "failing-checks", pr: row.context, ci: row.ci }
     : null;
-function gateReason(
+export function gateReason(
   row: T.PrSnapshot,
   allowDraft: boolean
 ): T.MergeGateReason | null {
   if (row.kind === "merged") return null;
+  if (row.kind === "wrong-base") return "wrong-merge-base";
   if (row.kind === "closed") return "closed-without-merge";
-  if (row.facts.isDraft && !allowDraft) return "draft-pr";
-  return row.facts.reviewDecision === "CHANGES_REQUESTED"
-    ? "changes-requested"
-    : null;
+  return openGate(row.facts, allowDraft, row.kind === "open" && hasOwnerGate(row.ci.all));
 }
 function gateBlocker(
   row: T.PrSnapshot,
@@ -174,7 +198,7 @@ function gateBlocker(
 ): T.MergeBlocker | null {
   const reason = gateReason(row, allowDraft);
   return reason === null ||
-    (reason === "draft-pr" &&
+    ((reason === "draft-pr" || reason === "merge-blocked" || reason === "merge-unknown") &&
       row.kind === "open" &&
       row.ci.kind === "ci-pending")
     ? null
@@ -192,6 +216,7 @@ function readyContribution(
     };
   if (
     row.kind !== "open" ||
+    !row.facts.headRefOid ||
     row.ci.kind !== "ci-clean" ||
     row.threads.length !== 0 ||
     conflictBlocker(row) !== null ||
@@ -199,11 +224,13 @@ function readyContribution(
   )
     return null;
   const reviewDecision = row.facts.reviewDecision;
-  if (reviewDecision === "CHANGES_REQUESTED") return null;
+  if (reviewDecision === "CHANGES_REQUESTED" || reviewDecision === "REVIEW_REQUIRED") return null;
   return {
     kind: "ready-pr",
     context: row.context,
     proof: {
+      headRefOid: row.facts.headRefOid,
+      baseRefName: row.facts.baseRefName,
       mergeability: "clear",
       threads: [],
       ci: row.ci,
@@ -425,6 +452,7 @@ export async function runSimple(args: {
   readonly contexts: T.NonEmpty<T.PrContext>;
   readonly mode: T.WatchMode;
   readonly statusOnly: boolean;
+  readonly trunk?: string;
   readonly options: T.PollingOptions;
 }): Promise<T.TerminalVerdict> {
   const stamp = verdictFactory(args.dependencies.clock, args.mode);
@@ -436,11 +464,18 @@ export async function runSimple(args: {
           reader: args.dependencies.reader,
           context,
           pendingHistory: "include",
+          trunk: args.trunk,
           allowDraft: args.options.allowDraft,
         })
       );
     const complete = nonEmpty(rows);
     if (complete === null) throw new Error("watch context cannot be empty");
+    for (const row of complete) {
+      if (row.kind !== "open" || readyContribution(row, args.options.allowDraft) === null) continue;
+      const current = await args.dependencies.reader.pullRequest(row.context);
+      if (!isDeepStrictEqual(current, row.facts))
+        throw new ChecksUnavailable(`PR #${row.context.number} changed during the status query`);
+    }
     if (args.statusOnly)
       return {
         kind: "terminal",
@@ -713,6 +748,7 @@ export function evaluateQueue(
 export async function runQueued(args: {
   readonly dependencies: RunDependencies;
   readonly contexts: T.NonEmpty<T.PrContext>;
+  readonly trunk: string;
   readonly options: T.PollingOptions;
 }): Promise<T.QueueTerminalVerdict> {
   let state = createQueueState(args.contexts, args.dependencies.clock.now());
@@ -737,6 +773,7 @@ export async function runQueued(args: {
           terminal: true,
           exitCode: 0,
           queue: state.queue,
+          trunk: args.trunk,
           merged: complete.merged,
         }),
       };
@@ -749,6 +786,7 @@ export async function runQueued(args: {
       reader: args.dependencies.reader,
       context,
       pendingHistory: "omit",
+      trunk: args.trunk,
       allowDraft: args.options.allowDraft,
     });
     const applied = applyQueueSnapshot(
@@ -783,6 +821,7 @@ export async function runQueued(args: {
             terminal: true,
             exitCode: 0,
             queue: state.queue,
+            trunk: args.trunk,
             merged: evaluation.merged,
           }),
         };

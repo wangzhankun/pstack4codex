@@ -21,7 +21,7 @@ Work in a scratch folder outside the repo, write a TLA+ spec and its config, and
 <skill dir>/scripts/statechart SPEC.tla [--config FILE] [--view FILE] [--out DIR]
 ```
 
-The first TLA+ run installs TLC and Java with mise and needs network access. `--tactics` applies only to `.lean` files and exits 2 on `.tla` inputs.
+For offline checks, set `TLA2TOOLS` to the absolute path of `tla2tools.jar` and `JAVA` to a Java 11 or newer executable. Without `TLA2TOOLS`, the first run uses mise to install TLC and Java and needs network access. `--tactics` applies only to `.lean` files and exits 2 on `.tla` inputs.
 
 ### Lean 4 proofs
 
@@ -38,6 +38,10 @@ Run against a `.lean` file pinned to Lean `v4.34.1`, or a standalone `.lean` fil
 - `--config` applies only to TLA+ specs and exits 2 on `.lean` inputs.
 - Toolchain lookup checks `LEAN_SYSROOT`, then `lean` and `lake` on `PATH` from the package root, then a pinned `mise` `http:lean` install for `v4.34.1`. Every resolved binary must report `v4.34.1`. Any other pin or version exits 2.
 - Runs on a Lake package call `lake setup-file` in place. `lake setup-file` writes the gitignored `.lake/` folder and may create `lake-manifest.json` when the package has none. Copy the Lake package into a temporary folder first so `.lake/` stays out of your checkout.
+
+### Codex sandbox
+
+Keep `--out` and the temporary directory writable. The CLI captures tool output in temporary files. To check subprocess support without downloading a toolchain, run `node <skill dir>/scripts/test/sandbox.test.ts` on Linux or macOS. This test uses recorded Lean facts. Only a live toolchain run can verify a new proof or model.
 
 ## TLA+ workflow
 

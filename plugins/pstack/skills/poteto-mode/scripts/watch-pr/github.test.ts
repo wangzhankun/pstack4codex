@@ -30,6 +30,25 @@ const context = {
   number: parsePrNumber(42),
 };
 
+it("returns an actionable query blocker without sleeping if gh cannot start", () => {
+  const program = `import { main } from ${JSON.stringify(import.meta.dir + "/cli.ts")};
+    import { GhGitHubReader } from ${JSON.stringify(import.meta.dir + "/github.ts")};
+    process.exitCode = await main(["--owner", "owner", "--repo", "repo", "--pr", "42"], {
+      reader: new GhGitHubReader(), stdout: console.log, stderr: console.error,
+      clock: { now: () => 0, observedAt: () => "now", sleep: () => { throw Error("unexpected sleep"); } },
+    });`;
+  const result = spawnSync(process.execPath, ["-e", program], {
+    encoding: "utf8", timeout: 3000, env: { ...process.env, PATH: "/nonexistent" },
+  });
+  expect(result.status).toBe(7);
+  const verdict = JSON.parse(result.stdout);
+  expect(verdict).toMatchObject({
+    kind: "BLOCKER",
+    blocker: { kind: "status-query", failures: 1, failure: { retryable: false } },
+  });
+  expect(verdict.blocker.failure.detail).toContain("gh");
+});
+
 describe("checks fallback chain", () => {
   it("uses a non-empty fast-path result without a rollup query", async () => {
     const reader = fakeReader({
@@ -64,7 +83,7 @@ describe("checks fallback chain", () => {
       fastPath: { kind: "checks", checks: [] },
       rollupPages: [{ checks: [pendingCheck("fallback")], endCursor: null }],
     });
-    expect((await resolveChecks(reader, context)).checks[0].name).toBe(
+    expect((await resolveChecks(reader, context)).checks[0]?.name).toBe(
       "fallback"
     );
     expect(reader.calls).toEqual(["checksFastPath", "checkRollupPage:null"]);
@@ -82,6 +101,15 @@ describe("checks fallback chain", () => {
       ChecksUnavailable
     );
     expect(reader.calls).toEqual(["checksFastPath", "checkRollupPage:null"]);
+  });
+
+  it("distinguishes gh reporting no checks from an unavailable check list", async () => {
+    const reader = fakeReader({
+      fastPath: {
+        kind: "unusable", exitCode: 1, stderr: "no checks reported on the 'feature' branch\n",
+      },
+    });
+    expect(await resolveChecks(reader, context)).toEqual({ source: "no-checks", checks: [] });
   });
 });
 

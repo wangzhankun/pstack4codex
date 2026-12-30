@@ -1,0 +1,43 @@
+name: Codex regression tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+      - name: Check local marketplace and workflows
+        run: |
+          npm install --global @openai/codex@0.180.0
+          python3 -B -m unittest discover -s tests -v
+      - name: Check PR watcher
+        working-directory: plugins/pstack/skills/poteto-mode/scripts
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          bun run typecheck
+          bun run test
+      - name: Check statechart and sandbox recovery
+        working-directory: plugins/pstack/skills/statechart/scripts
+        env:
+          npm_config_ignore_scripts: 'true'
+        run: |
+          npm install --no-audit --no-fund --no-package-lock
+          node --disable-warning=ExperimentalWarning --test --test-concurrency=2 test/*.test.ts

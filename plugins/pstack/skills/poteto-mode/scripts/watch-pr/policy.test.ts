@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { WatcherQueryError } from "./github.ts";
+import { WatcherQueryError, parseFastCheck } from "./github.ts";
+import { renderPretty, renderStatusTable } from "./render.ts";
 import {
   applyQueueSnapshot,
   assessGitHubMerge,
@@ -44,27 +45,123 @@ const options = {
 } satisfies PollingOptions;
 
 describe("readiness truth table", () => {
+  for (const state of ["FAILURE", "ERROR", "PENDING", "EXPECTED"] as const) {
+    it(`honors the ${state} head rollup despite a passing check list`, async () => {
+      const row = await readSnapshot({
+        reader: fakeReader({ commitRollups: [{ oid: "head", state }] }),
+        context: context(1), pendingHistory: "include", allowDraft: false,
+      });
+      const expected = ["FAILURE", "ERROR"].includes(state) ? "blocker" : "waiting";
+      expect(classifyPr(row).kind).toBe(expected);
+      expect(selectTierMajorStackDecision([row]).kind).toBe(expected);
+      expect(renderStatusTable([row])).not.toContain("| ✅ | ✅ | ✅ |");
+    });
+  }
+
+  for (const state of ["ACTION_REQUIRED", "PENDING"]) {
+    it(`reports the ${state} owner gate even without a GitHub review decision`, async () => {
+      const gate = parseFastCheck({ name: "Code Review Gate", state, bucket: "pending" });
+      const row = await readSnapshot({
+        reader: fakeReader({
+          facts: { reviewDecision: null },
+          fastPath: { kind: "checks", checks: [passingCheck(), gate] },
+          commitRollups: [{ oid: "head", state: "PENDING" }],
+        }),
+        context: context(1), pendingHistory: "include", allowDraft: false,
+      });
+      expect(classifyPr(row)).toMatchObject({ kind: "blocker", blocker: { reason: "review-required" } });
+      expect(renderStatusTable([row])).not.toContain("| ✅ | ✅ | ✅ |");
+    });
+  }
+
+  const blocked = [
+    [{ mergeStateStatus: "BLOCKED", reviewDecision: "REVIEW_REQUIRED" }, "review-required"],
+    [{ reviewDecision: "REVIEW_REQUIRED" }, "review-required"],
+    [{ mergeStateStatus: "BEHIND" }, "stale-base"],
+    [{ mergeStateStatus: "BLOCKED" }, "merge-blocked"],
+    [{ mergeStateStatus: "UNKNOWN" }, "merge-unknown"],
+    [{ mergeable: "UNKNOWN" }, "merge-unknown"],
+    [{ mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN" }, "merge-unknown"],
+    [{ mergeStateStatus: "UNSTABLE" }, "merge-blocked"],
+    [{ mergeStateStatus: "HAS_HOOKS" }, "merge-blocked"],
+    [{ isDraft: true, mergeStateStatus: "BLOCKED" }, "merge-blocked"],
+  ] as const;
+  for (const [facts, reason] of blocked) {
+    it(`never reports ready for ${JSON.stringify(facts)} with green CI`, async () => {
+      const reader = fakeReader({ facts });
+      const row = await readSnapshot({
+        reader, context: context(1), pendingHistory: "include", allowDraft: true,
+      });
+      expect(classifyPr(row, true)).toMatchObject({ kind: "blocker", blocker: { reason } });
+      expect(selectTierMajorStackDecision([row], true)).toMatchObject({
+        kind: "blocker", blocker: { reason },
+      });
+      expect(renderStatusTable([row])).not.toContain("| ✅ | ✅ | ✅ |");
+      const result = await runQueued({
+        contexts: [context(1)], trunk: "main", options: { ...options, allowDraft: true },
+        dependencies: {
+          reader, emit() {},
+          clock: {
+            now: () => 0, observedAt: () => "now",
+            async sleep() { throw new Error("unexpected wait"); },
+          },
+        },
+      });
+      expect(result).toMatchObject({ kind: "BLOCKER", exitCode: 6, blocker: { reason } });
+      expect(renderPretty(result)).toContain(reason);
+    });
+  }
+
+  it("honors explicitly allowed drafts and branches without required reviews", async () => {
+    for (const draft of [false, true]) {
+      const row = await readSnapshot({
+        reader: fakeReader({ facts: {
+          isDraft: draft, mergeStateStatus: draft ? "DRAFT" : "CLEAN", reviewDecision: null,
+        } }),
+        context: context(1), pendingHistory: "include", allowDraft: draft,
+      });
+      expect(classifyPr(row, draft).kind).toBe("ready");
+      if (draft) expect(classifyPr(row, false).kind).toBe("blocker");
+    }
+  });
+
+  it("keeps polling checks while GitHub reports the pending CI gate as blocked", async () => {
+    const row = await readSnapshot({
+      reader: fakeReader({
+        facts: { mergeStateStatus: "BLOCKED" },
+        fastPath: { kind: "checks", checks: [pendingCheck()] },
+      }),
+      context: context(1), pendingHistory: "omit", allowDraft: false,
+    });
+    expect(classifyPr(row).kind).toBe("waiting");
+    expect(selectTierMajorStackDecision([row]).kind).toBe("waiting");
+  });
+
   it("covers every specified row and every UNKNOWN rollup value", () => {
     const cases: readonly [
       PullRequestFacts["mergeStateStatus"],
       RollupState,
-      "allowed" | "refused",
+      "allowed" | "refused" | "unconfirmed",
     ][] = [
       ["BLOCKED", "FAILURE", "refused"],
       ["BLOCKED", "ERROR", "refused"],
-      ["BLOCKED", "PENDING", "allowed"],
-      ["UNSTABLE", "FAILURE", "allowed"],
-      ["UNKNOWN", "ERROR", "allowed"],
-      ["UNKNOWN", "EXPECTED", "allowed"],
-      ["UNKNOWN", "FAILURE", "allowed"],
-      ["UNKNOWN", "PENDING", "allowed"],
-      ["UNKNOWN", "SUCCESS", "allowed"],
-      ["UNKNOWN", null, "allowed"],
+      ["BLOCKED", "PENDING", "unconfirmed"],
+      ["UNSTABLE", "FAILURE", "unconfirmed"],
+      ["UNKNOWN", "ERROR", "unconfirmed"],
+      ["UNKNOWN", "EXPECTED", "unconfirmed"],
+      ["UNKNOWN", "FAILURE", "unconfirmed"],
+      ["UNKNOWN", "PENDING", "unconfirmed"],
+      ["UNKNOWN", "SUCCESS", "unconfirmed"],
+      ["UNKNOWN", null, "unconfirmed"],
       ["CLEAN", "SUCCESS", "allowed"],
     ];
     for (const [mergeStateStatus, headRollupState, expected] of cases) {
       expect(
-        assessGitHubMerge({ mergeStateStatus, headRollupState }).kind
+        assessGitHubMerge({
+          facts: { mergeStateStatus, mergeable: "MERGEABLE", isDraft: false, reviewDecision: "APPROVED" },
+          headRollupState,
+          allowDraft: false,
+        }).kind
       ).toBe(expected);
     }
   });
@@ -278,6 +375,7 @@ describe("queued-stack cadence", () => {
     let now = 0;
     let sleeps = 0;
     const running = runQueued({
+      trunk: "main",
       dependencies: {
         reader,
         clock: {
@@ -361,6 +459,7 @@ describe("queued-stack cadence", () => {
     let sleeps = 0;
     const emitted: ProgressVerdict[] = [];
     const running = runQueued({
+      trunk: "main",
       dependencies: {
         reader,
         clock: {
@@ -443,7 +542,7 @@ describe("polling deadline sleeps", () => {
       };
       const polling = { ...options, interval: 60, timeout: 5 };
       const result = mode === "queued-stack"
-        ? await runQueued({ dependencies, contexts: [context(1)], options: polling })
+        ? await runQueued({ dependencies, contexts: [context(1)], trunk: "main", options: polling })
         : await runSimple({ dependencies, contexts: [context(1)], mode: "single", statusOnly: false, options: polling });
       expect(result.kind).toBe("TIMEOUT");
       expect(sleeps).toEqual([5]);

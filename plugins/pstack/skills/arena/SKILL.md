@@ -16,17 +16,17 @@ Every candidate gets the same prompt, so the prompt is the contract.
 1. State the artifact each candidate is producing.
 2. Derive the rubric, 3-6 concrete gradeable criteria for what success looks like on *this* task. It is the picker's tool in Phase D. Candidates only see the task.
 3. Use the arena runners preferences from CODEX.md. Default to three candidates. Keep at least two independent approaches and record the actual models used.
-4. Give each candidate its own output location (a git worktree where possible, otherwise `/tmp/arena-<slug>/candidate-<n>/`), per the **separate-before-serializing-shared-state** principle skill.
+4. Give each candidate a separate checkout or output directory with a neutral project name. Keep other outputs and selection notes private.
 
 ## Phase B: Fan out
 
-Spawn all N subagents concurrently where supported, each with the task, the path to the shared grounding, its own output path, and instructions to produce the artifact and a short rationale naming the alternatives it considered and what it rejected.
+Follow [independent runs](../../CODEX.md#independent-runs) for both phases B and C. Spawn concurrently where supported. Each candidate sees the task, shared project material and its own path. Request the artifact and brief design notes. Keep the rubric and other attempts private.
 
 If a candidate produces no output, proceed with N-1 and note the dropout.
 
 ## Phase C: Cross-judge
 
-After Phase B, use a fresh read-only judge from the arena cross-judge pool if available. Prefer a different model. Have it score anonymized candidates against each rubric criterion and recommend a base.
+After Phase B, use a fresh read-only judge from the arena cross-judge pool if available. Prefer a different model. Have it score anonymized candidates against each rubric criterion and recommend a base. Report any gaps in isolation and label a non-blind run.
 
 ## Phase D: Pick a base
 

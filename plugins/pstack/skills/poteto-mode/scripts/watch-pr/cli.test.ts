@@ -5,8 +5,6 @@ import { renderJson, renderPretty } from "./render.ts";
 import type { GitHubReader, WatcherVerdict } from "./types.ts";
 import { parsePrNumber } from "./types.ts";
 
-const silentIo = { stdout: () => {}, stderr: () => {} };
-
 function testRuntime(reader: GitHubReader): {
   readonly runtime: CliRuntime;
   readonly stdout: string[];
@@ -34,7 +32,7 @@ function testRuntime(reader: GitHubReader): {
 
 describe("parseArgs", () => {
   it("uses the specified defaults", () => {
-    expect(parseArgs([], silentIo)).toMatchObject({
+    expect(parseArgs([])).toMatchObject({
       owner: null,
       repo: null,
       pr: null,
@@ -56,6 +54,8 @@ describe("parseArgs", () => {
     const parsed = parseArgs(
       [
         "--queued-stack",
+        "--trunk",
+        "release/1",
         "--stack-prs",
         "#10, 11,#12",
         "--interval",
@@ -68,10 +68,10 @@ describe("parseArgs", () => {
         "3",
         "--allow-draft",
         "--pretty",
-      ],
-      silentIo
+      ]
     );
     expect(parsed.mode).toBe("queued-stack");
+    expect(parsed.trunk).toBe("release/1");
     expect(parsed.stackPrs.map(Number)).toEqual([10, 11, 12]);
     expect(parsed.polling).toEqual({
       interval: 2.5,
@@ -92,7 +92,11 @@ describe("parseArgs", () => {
       ["--max-query-errors", "1.5"],
       ["--stack", "--queued-stack"],
       ["--stack-prs", "1,2"],
-      ["--queued-stack", "--stack-prs", "1,1"],
+      ["--queued-stack", "--stack-prs", "1,1", "--trunk", "main"],
+      ["--queued-stack", "--stack-prs", "1"],
+      ["--queued-stack", "--trunk", "main", "--pr", "1"],
+      ["--queued-stack", "--trunk", " "],
+      ["--trunk", "main"],
     ];
     for (const argv of invalid) {
       const harness = testRuntime(fakeReader());
@@ -173,6 +177,8 @@ describe("main", () => {
         "--repo",
         "repo",
         "--queued-stack",
+        "--trunk",
+        "main",
         "--stack-prs",
         "1",
         "--status-only",
@@ -212,6 +218,94 @@ describe("main", () => {
         ci: { kind: "ci-github-rejected" },
       },
     });
+  });
+
+  it("rejects a stale head, a retargeted base, or a lost approval before reporting READY", async () => {
+    for (const change of [
+      { headRefOid: "new" }, { baseRefName: "other" }, { reviewDecision: "REVIEW_REQUIRED" },
+    ] as const) {
+      const reader = fakeReader();
+      let first = true;
+      const harness = testRuntime({
+        ...reader,
+        async pullRequest(pr) {
+          const initial = first;
+          first = false;
+          return { ...await reader.pullRequest(pr), ...(initial ? {} : change) };
+        },
+      });
+      const code = await main(["--pr", "1", "--max-query-errors", "1"], harness.runtime);
+      expect(code).toBe(7);
+      expect(JSON.parse(harness.stdout.at(-1) ?? "null").kind).toBe("BLOCKER");
+    }
+  });
+
+  it("rejects stale rollups, unknown heads and missing check evidence", async () => {
+    for (const input of [
+      { facts: { headRefOid: null } },
+      { commitRollups: [] },
+      { commitRollups: [{ oid: "head", state: null }] },
+      { commitRollups: [{ oid: "head", state: "SUCCESS" }, { oid: "new", state: "SUCCESS" }] },
+      { commitRollups: [{ oid: "new", state: "FAILURE" }] },
+    ] as const) {
+      const harness = testRuntime(fakeReader(input));
+      expect(await main(["--pr", "1", "--max-query-errors", "1"], harness.runtime)).toBe(7);
+      expect(harness.stdout.join("")).not.toContain("READY");
+    }
+  });
+
+  it("records the exact head and base for a PR with no checks and no required review", async () => {
+    const harness = testRuntime(fakeReader({
+      facts: { reviewDecision: null },
+      fastPath: { kind: "checks", checks: [] },
+      commitRollups: [{ oid: "head", state: null }],
+    }));
+    expect(await main(["--pr", "1", "--max-query-errors", "1"], harness.runtime)).toBe(0);
+    expect(JSON.parse(harness.stdout.at(-1) ?? "null")).toMatchObject({
+      kind: "READY", scope: { pr: { proof: {
+        headRefOid: "head", baseRefName: "main", ci: { source: "no-checks", all: [] },
+      } } },
+    });
+  });
+
+  it("checks the newest commit when all 50 rollup slots are in use", async () => {
+    const previous = Array.from({ length: 49 }, (_, i) => ({ oid: String(i), state: "FAILURE" as const }));
+    const harness = testRuntime(fakeReader({
+      commitRollups: [...previous, { oid: "head", state: "SUCCESS" }],
+    }));
+    expect(await main(["--pr", "1", "--max-query-errors", "1"], harness.runtime)).toBe(0);
+    expect(JSON.parse(harness.stdout.at(-1) ?? "null")).toMatchObject({
+      kind: "READY", scope: { pr: { proof: { headRefOid: "head" } } },
+    });
+  });
+
+  it("only completes the queue when every merge targeted the selected trunk", async () => {
+    const argv = ["--queued-stack", "--stack-prs", "1,2", "--trunk", "release/1"];
+    for (const baseRefName of ["release/1", "parent"]) {
+      const base = fakeReader({ facts: { state: "MERGED", mergedAt: "now", baseRefName: "release/1" } });
+      const harness = testRuntime({
+        ...base,
+        async pullRequest(pr) {
+          const facts = await base.pullRequest(pr);
+          return pr.number === 2 ? { ...facts, baseRefName } : facts;
+        },
+      });
+      const code = await main(argv, harness.runtime);
+      const verdict = JSON.parse(harness.stdout.at(-1) ?? "null");
+      if (baseRefName === "release/1") {
+        expect(code).toBe(0);
+        expect(verdict).toMatchObject({ kind: "COMPLETE", trunk: "release/1" });
+      } else {
+        expect(code).toBe(6);
+        expect(verdict).toMatchObject({
+          kind: "BLOCKER",
+          blocker: { reason: "wrong-merge-base", pr: { number: 2 } },
+        });
+        harness.stdout.length = 0;
+        expect(await main([...argv, "--status-only", "--pretty"], harness.runtime)).toBe(0);
+        expect(harness.stdout.join("")).toContain("merged into parent, expected release/1");
+      }
+    }
   });
 
   it("shows help without touching the reader", async () => {
