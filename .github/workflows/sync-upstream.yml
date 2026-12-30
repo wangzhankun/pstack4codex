@@ -1,0 +1,67 @@
+name: Sync pstack for Codex
+
+on:
+  schedule:
+    - cron: '17 0 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream-pstack
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.sync.outputs.commit }}
+      tree: ${{ steps.sync.outputs.tree }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: sync
+        name: Prepare the Codex port
+        run: |
+          python3 -B scripts/sync-upstream/sync.py --apply --report "$GITHUB_STEP_SUMMARY"
+          if ! git diff --cached --quiet; then
+            python3 -c 'import json; print("commit=" + json.load(open("upstream.lock.json"))["commit"])' >> "$GITHUB_OUTPUT"
+            echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+          fi
+
+  verify:
+    needs: prepare
+    if: needs.prepare.outputs.commit != ''
+    uses: ./.github/workflows/test.yml
+    with:
+      upstream: ${{ needs.prepare.outputs.commit }}
+      tree: ${{ needs.prepare.outputs.tree }}
+
+  publish:
+    needs: [prepare, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Rebuild the exact tested tree without running upstream code
+        env:
+          UPSTREAM: ${{ needs.prepare.outputs.commit }}
+          TREE: ${{ needs.prepare.outputs.tree }}
+        run: |
+          python3 -B scripts/sync-upstream/sync.py --apply --target "$UPSTREAM" --report "$RUNNER_TEMP/body.md"
+          test "$(git write-tree)" = "$TREE"
+      - name: Create or refresh the review PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git
+          python3 -B scripts/sync-upstream/publish.py "$RUNNER_TEMP/body.md"
